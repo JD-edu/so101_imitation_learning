@@ -77,12 +77,12 @@ def mouse_move(window, xpos, ypos):
     else:
         action = mj.mjtMouse.mjMOUSE_ZOOM
 
-    mj.mjv_moveCamera(model, action, dx/height, dy/height, scene, cam)
+    mj.mjv_moveCamera(model, action, dx/height, dy/height, cam)
 
 # scroll callback
 def scroll(window, xoffset, yoffset):
     action = mj.mjtMouse.mjMOUSE_ZOOM
-    mj.mjv_moveCamera(model, action, 0.0, -0.05 * yoffset, scene, cam)   
+    mj.mjv_moveCamera(model, action, 0.0, -0.05 * yoffset, cam)
 
 # [수정] 업로드 해주신 올바른 XML 파일명으로 변경
 xml_name = "scene.xml"
@@ -124,11 +124,23 @@ yaw = 0.0
 roll_deg, pitch_deg, yaw_deg = 0.0, 0.0, 0.0
 dt = model.opt.timestep  # XML에 정의된 0.001초 timestep
 
+# 센서/액추에이터 ID, sensordata 내 시작 주소는 불변이므로 루프 전에 1회만 조회
+# (센서 ID는 sensordata의 시작 주소가 아니다)
+acc_id = model.sensor(name='imu_acc').id
+gyro_id = model.sensor(name='imu_gyro').id
+acc_adr = model.sensor_adr[acc_id]
+gyro_adr = model.sensor_adr[gyro_id]
+acc_dim = model.sensor_dim[acc_id]
+gyro_dim = model.sensor_dim[gyro_id]
+
+left_id = model.actuator(name='left-velocity-servo').id
+right_id = model.actuator(name='right-velocity-servo').id
+
 # 루프
 while not glfw.window_should_close(window):
-    mj.mj_step(model, data)
-    
-    # 휠 제어 로직
+    time_prev = data.time
+
+    # 휠 제어 로직 (ctrl은 유지되므로 프레임당 1회만 설정)
     velocity = 40.0
     left_vel = 0.0
     right_vel = 0.0
@@ -147,29 +159,24 @@ while not glfw.window_should_close(window):
         left_vel += velocity
         right_vel -= velocity
 
-    try:
-        left_id = model.actuator(name='left-velocity-servo')
-        right_id = model.actuator(name='right-velocity-servo')
-        data.ctrl[left_id.id] = left_vel * left_handycap
-        data.ctrl[right_id.id] = right_vel
-    except Exception as e:
-        print("Actuator 이름 오류:", e)
+    data.ctrl[left_id] = left_vel * left_handycap
+    data.ctrl[right_id] = right_vel
 
-    # --- [추가/수정] IMU 센서 데이터를 이용한 Pitch, Roll, Yaw 계산 ---
-    try:
-        acc_id = model.sensor(name='imu_acc').id
-        gyro_id = model.sensor(name='imu_gyro').id
-       
-        # 센서 ID는 sensordata의 시작 주소가 아니다.
-        acc_adr = model.sensor_adr[acc_id]
-        gyro_adr = model.sensor_adr[gyro_id]
-        acc_data = data.sensordata[acc_adr:acc_adr + model.sensor_dim[acc_id]]
-        gyro_data = data.sensordata[gyro_adr:gyro_adr + model.sensor_dim[gyro_id]]
+    # 실제 시간(60fps)에 맞춰 시뮬레이션 진행
+    # (timestep=0.001 이므로 프레임당 약 16~17스텝)
+    while (data.time - time_prev) < (1.0/60.0):
+        mj.mj_step(model, data)
+
+        # --- IMU 센서 데이터를 이용한 Roll, Pitch, Yaw 계산 ---
+        # 자이로 적분은 물리 스텝마다 해야 yaw가 정확해진다 (프레임 단위로 하면
+        # 스텝 사이의 각속도가 누락되어 yaw가 실제보다 작게 누적된다)
+        acc_data = data.sensordata[acc_adr:acc_adr + acc_dim]
+        gyro_data = data.sensordata[gyro_adr:gyro_adr + gyro_dim]
 
         # 1. 가속도계를 사용한 Roll, Pitch 계산
         roll = np.arctan2(acc_data[1], acc_data[2])
         pitch = np.arctan2(-acc_data[0], np.sqrt(acc_data[1]**2 + acc_data[2]**2))
-        
+
         # 2. 자이로스코프 Z축 각속도를 누적 적분하여 Yaw 계산
         yaw += gyro_data[2] * dt
 
@@ -178,9 +185,6 @@ while not glfw.window_should_close(window):
         pitch_deg = np.degrees(pitch)
         yaw_deg = np.degrees(yaw)
 
-    except Exception as e:
-        print("IMU 센서 읽기 오류:", e)
-    
     # 카메라에서 장면 생성
     mj.mjv_updateScene(model, data, mj.MjvOption(), None, cam, mj.mjtCatBit.mjCAT_ALL, scene)
 

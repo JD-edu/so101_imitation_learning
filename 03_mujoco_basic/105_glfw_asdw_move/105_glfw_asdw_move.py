@@ -100,14 +100,12 @@ def mouse_move(window, xpos, ypos):
     else:
         action = mj.mjtMouse.mjMOUSE_ZOOM
 
-    mj.mjv_moveCamera(model, action, dx/height,
-                      dy/height, scene, cam)
+    mj.mjv_moveCamera(model, action, dx/height, dy/height, cam)
 
 # scroll callback
 def scroll(window, xoffset, yoffset):
     action = mj.mjtMouse.mjMOUSE_ZOOM
-    mj.mjv_moveCamera(model, action, 0.0, -0.05 *
-                      yoffset, scene, cam)   
+    mj.mjv_moveCamera(model, action, 0.0, -0.05 * yoffset, cam)
 
 # MJCF 모델 로딩
 xml_name = "scene.xml"
@@ -145,16 +143,20 @@ cam.distance = 1
 cam.elevation = -45
 cam.azimuth = 90
 
+# 액추에이터 ID는 불변이므로 루프 시작 전 1회만 조회
+left_id = model.actuator(name='left-velocity-servo').id
+right_id = model.actuator(name='right-velocity-servo').id
+
 # 화면 버퍼 크기 조회
 width, height = glfw.get_framebuffer_size(window)
 viewport = mj.MjrRect(0, 0, width, height)
 
 # 루프
 while not glfw.window_should_close(window):
-    mj.mj_step(model, data)
-    # 키 입력에 따라 휠 제어
-    #velocity = 5.0  # 휠 속도
-    velocity = 40.0  # 휠 속도
+    time_prev = data.time
+
+    # 키 입력에 따라 휠 제어 (ctrl은 유지되므로 프레임당 1회만 설정)
+    velocity = 40.0
     left_vel = 0.0
     right_vel = 0.0
     left_handycap = 0.7
@@ -171,18 +173,14 @@ while not glfw.window_should_close(window):
     if key_state['d']:
         left_vel += velocity
         right_vel -= velocity
-    #print(left_vel, right_vel)
-    # 휠 속도 적용
-    try:
-        left_id = model.actuator(name='left-velocity-servo')
-        right_id = model.actuator(name='right-velocity-servo')
-        print(left_vel, right_vel)
-        
-        data.ctrl[left_id.id] = left_vel * left_handycap
-        data.ctrl[right_id.id] = right_vel
-    except Exception as e:
-        print("Actuator 이름 오류:", e)
-    
+
+    data.ctrl[left_id] = left_vel * left_handycap
+    data.ctrl[right_id] = right_vel
+
+    # 실제 시간(60fps)에 맞춰 시뮬레이션 진행
+    # (timestep=0.001 이므로 프레임당 약 16~17스텝)
+    while (data.time - time_prev) < (1.0/60.0):
+        mj.mj_step(model, data)
 
     # 카메라에서 장면 생성
     mj.mjv_updateScene(model, data, mj.MjvOption(), None, cam, mj.mjtCatBit.mjCAT_ALL, scene)

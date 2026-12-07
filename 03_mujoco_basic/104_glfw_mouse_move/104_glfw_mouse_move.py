@@ -68,14 +68,12 @@ def mouse_move(window, xpos, ypos):
     else:
         action = mj.mjtMouse.mjMOUSE_ZOOM
 
-    mj.mjv_moveCamera(model, action, dx/height,
-                      dy/height, scene, cam)
+    mj.mjv_moveCamera(model, action, dx/height, dy/height, cam)
 
 # scroll callback
 def scroll(window, xoffset, yoffset):
     action = mj.mjtMouse.mjMOUSE_ZOOM
-    mj.mjv_moveCamera(model, action, 0.0, -0.05 *
-                      yoffset, scene, cam)   
+    mj.mjv_moveCamera(model, action, 0.0, -0.05 * yoffset, cam)
 
 # MJCF 모델 로딩
 xml_name = "scene.xml"
@@ -114,7 +112,12 @@ viewport = mj.MjrRect(0, 0, width, height)
 
 # 루프
 while not glfw.window_should_close(window):
-    mj.mj_step(model, data)
+    time_prev = data.time
+
+    # 실제 시간(60fps)에 맞춰 시뮬레이션 진행
+    # (timestep=0.001 이므로 프레임당 약 16~17스텝)
+    while (data.time - time_prev) < (1.0/60.0):
+        mj.mj_step(model, data)
 
     # 카메라에서 장면 생성
     mj.mjv_updateScene(model, data, mj.MjvOption(), None, cam, mj.mjtCatBit.mjCAT_ALL, scene)

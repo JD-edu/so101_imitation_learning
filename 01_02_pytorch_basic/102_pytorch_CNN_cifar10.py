@@ -4,7 +4,8 @@ import torchvision.transforms as transforms
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torchsummary import summary
+from PIL import Image
+#from torchsummary import summary
 
 def main():
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -61,7 +62,7 @@ def main():
             return x
 
     net = ImprovedCNN().to(device)
-    summary(net,(3, 32, 32))
+    #summary(net,(3, 32, 32))
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(net.parameters(), lr=0.001)
 
@@ -70,6 +71,14 @@ def main():
         running_loss = 0.0
         net.train()
         for i, data in enumerate(trainloader, 0):
+            if epoch == 0 and i == 0:
+                images, targets = data
+                label = targets[0].item()
+                # 표시할 이미지에만 Normalize의 역변환을 적용합니다.
+                image = torchvision.transforms.functional.to_pil_image(images[0] * 0.5 + 0.5)
+                print(f"첫 번째 학습 이미지 정답: {trainset.classes[label]} ({label})")
+                image.resize((256, 256), resample=Image.Resampling.NEAREST).show()
+
             inputs, labels = data[0].to(device), data[1].to(device)
 
             optimizer.zero_grad()

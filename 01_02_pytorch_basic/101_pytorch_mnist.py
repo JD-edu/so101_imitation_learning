@@ -66,6 +66,8 @@ for epoch in range(epochs):
         optimizer.step()
 
         if batch_idx % 200 == 0:
+
+            print(output.shape)
             print(f"Epoch [{epoch+1}/{epochs}], Step [{batch_idx}/{len(train_loader)}], Loss: {loss.item():.4f}")
 
 # 6. 추론 (Inference)
