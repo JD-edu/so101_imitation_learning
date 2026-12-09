@@ -147,6 +147,17 @@ CUDA 없이 실행하려면 `--device cpu`를 추가한다.
 calibrate → collect → inspect → train → infer
 ```
 
+### 모터 ID 확인
+
+USB-시리얼 포트에 연결된 SO-101 모터의 ID를 읽어 출력한다. 기본적으로 ID
+1부터 6까지 확인한다.
+
+```bash
+python -m so101_real_leader_mujoco_il.cli read-ids --port /dev/ttyUSB0
+```
+
+더 넓은 범위를 검색하려면 `--scan-max-id 20`처럼 지정한다.
+
 ### 1. 실제 리더 칼리브레이션
 
 ```bash

@@ -8,6 +8,7 @@ class MiniFeetechDriver:
 
     REG_PRESENT_POSITION = 56
     REG_TORQUE_ENABLE = 40
+    REG_ID = 5
 
     def __init__(self, port: str = "/dev/ttyUSB0", baudrate: int = 1_000_000):
         self.ser = serial.Serial(port, baudrate, timeout=0.05)
@@ -47,6 +48,24 @@ class MiniFeetechDriver:
         if response[0:2] != b"\xff\xff" or response[2] != motor_id:
             return None
         return ((response[6] << 8) | response[5]) & 0x0FFF
+
+    def read_register(self, motor_id: int, address: int, size: int) -> bytes | None:
+        """Read a raw STS3215 register and return its data bytes."""
+        response = self._write_and_read(
+            motor_id, 0x02, [address, size], response_bytes=6 + size
+        )
+        if len(response) < 6 + size:
+            return None
+        if response[0:2] != b"\xff\xff" or response[2] != motor_id:
+            return None
+        if response[4] != 0:
+            return None
+        return bytes(response[5 : 5 + size])
+
+    def get_id(self, motor_id: int) -> int | None:
+        """Read the configured servo ID by probing a candidate bus ID."""
+        data = self.read_register(motor_id, self.REG_ID, 1)
+        return data[0] if data is not None else None
 
     def close(self) -> None:
         if self.ser.is_open:

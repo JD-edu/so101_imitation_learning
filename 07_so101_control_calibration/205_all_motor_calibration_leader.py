@@ -98,7 +98,7 @@ class FullArmCalibrator:
 
 if __name__ == "__main__":
     # 포트 주소 확인 필수! (leader/follower 여부에 따라 /dev/ttyUSB0 또는 1)
-    calibrator = FullArmCalibrator(port="/dev/ttyUSB0")
+    calibrator = FullArmCalibrator(port="/dev/ttyACM0")
     calibrator.run()
 
     

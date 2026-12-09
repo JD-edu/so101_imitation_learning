@@ -8,7 +8,7 @@ class MiniFeetechDriver:
     REG_PRESENT_POSITION = 56
     REG_TORQUE_ENABLE = 40
 
-    def __init__(self, port='/dev/ttyUSB0', baudrate=1000000):
+    def __init__(self, port='/dev/ttyACM0', baudrate=1000000):
         # 1. 시리얼 포트 설정 (LeRobot도 1M baudrate 사용)
         self.ser = serial.Serial(port, baudrate, timeout=0.05)
         
@@ -50,7 +50,7 @@ class MiniFeetechDriver:
 
 # --- 실행 예시 ---
 if __name__ == "__main__":
-    driver = MiniFeetechDriver(port='/dev/ttyUSB0') # 본인의 포트에 맞게 수정
+    driver = MiniFeetechDriver(port='/dev/ttyACM0') # 본인의 포트에 맞게 수정
     
     MOTOR_ID = 1
     driver.set_torque(MOTOR_ID, True)

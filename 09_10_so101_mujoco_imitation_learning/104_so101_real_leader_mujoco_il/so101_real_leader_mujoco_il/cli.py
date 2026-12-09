@@ -14,6 +14,18 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--xml")
     calibrate.add_argument("--output")
 
+    read_ids = commands.add_parser(
+        "read-ids", help="read and print connected SO-101 motor IDs"
+    )
+    read_ids.add_argument("--port", default="/dev/ttyUSB0")
+    read_ids.add_argument("--baudrate", type=int, default=1_000_000)
+    read_ids.add_argument(
+        "--scan-max-id",
+        type=int,
+        default=6,
+        help="probe IDs from 1 through this value (default: 6)",
+    )
+
     collect = commands.add_parser("collect", help="record hardware-leader demonstrations")
     collect.add_argument("--dataset-root", required=True)
     collect.add_argument("--repo-id", default="local/so101_real_leader_mujoco")
@@ -64,7 +76,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    if args.command == "calibrate":
+    if args.command == "read-ids":
+        from .hardware import MiniFeetechDriver
+
+        if not 1 <= args.scan_max_id <= 253:
+            raise SystemExit("--scan-max-id must be between 1 and 253")
+        with MiniFeetechDriver(args.port, args.baudrate) as driver:
+            found = []
+            for motor_id in range(1, args.scan_max_id + 1):
+                configured_id = driver.get_id(motor_id)
+                if configured_id is not None:
+                    found.append(configured_id)
+                    print(f"motor ID: {configured_id}")
+        if not found:
+            print("No responding motors found.")
+    elif args.command == "calibrate":
         from .calibration import LeaderCalibrator, save_calibration
         from .runtime import DEFAULT_CALIBRATION, DEFAULT_XML
 
