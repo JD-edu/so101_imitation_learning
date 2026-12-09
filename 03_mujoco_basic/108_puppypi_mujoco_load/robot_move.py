@@ -2,6 +2,7 @@ import mujoco
 import glfw
 import time
 import numpy as np
+import os
 
 # GLFW 윈도우 크기 설정
 WIDTH, HEIGHT = 1200, 900
@@ -20,7 +21,8 @@ def main():
     glfw.swap_interval(1) # V-Sync 활성화 (화면 주사율에 맞춤)
 
     # 2. MuJoCO 모델 및 데이터 로드 (XML 내부 파라미터 적용 상태)
-    model = mujoco.MjModel.from_xml_path('scene.xml')
+    xml_path = os.path.join(os.path.dirname(__file__), "scene.xml")
+    model = mujoco.MjModel.from_xml_path(xml_path)
     data = mujoco.MjData(model)
 
     # 3. MuJoCO 시각화 및 카메라/옵션 객체 생성
