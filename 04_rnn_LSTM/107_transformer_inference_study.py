@@ -1,4 +1,4 @@
-    import torch
+import torch
     import re
     import torch.nn as nn
 
@@ -118,3 +118,4 @@
                 response.append(word)
             print('response', " ".join(response))
             
+    

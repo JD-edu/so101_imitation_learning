@@ -139,10 +139,50 @@ class TransformerEncoderBC(nn.Module):
         self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.head = nn.Linear(d_model, dof)
 
+    # forward 입력 및 전체 데이터 흐름
+    #
+    # state_seq는 최근 10개 시간 스텝의 6관절 상태값이다.
+    # Dataset에서는 state[t-9] ~ state[t]를 사용하므로, 현재 시점 t의 상태도 포함한다.
+    #
+    # 입력 shape:
+    #   [B, 10, 6]
+    #   B  : batch size
+    #   10 : history, 시간 스텝 수
+    #   6  : 실제 로봇 관절 수(DOF)
+    #
+    # state_projector는 nn.Linear(6, 64)이며, 각 시간 스텝의 6관절값을
+    # 64차원 feature/embedding으로 변환한다. 실제 관절이 64개가 되는 것은 아니다.
+    # Linear는 마지막 차원에 적용되므로:
+    #   [B, 10, 6] -> [B, 10, 64]
+    #
+    # pos_embedding은 함수가 아니라 학습 가능한 nn.Parameter 텐서이다.
+    # shape은 [1, 10, 64]이며, 각 시간 위치의 정보를 표현한다.
+    # batch 차원 1은 broadcasting되어 [B, 10, 64]에 더해진다.
+    #
+    # 이후 Transformer Encoder가 10개 시간 스텝 사이의 관계를 처리한다.
+    # Transformer 출력에서 마지막 시간 위치 x[:, -1]만 선택하여
+    # 현재 시점의 정보를 사용하고, head(Linear(64, 6))가 최종 6관절 action을 출력한다.
+    #
+    # 전체 shape 변화:
+    #   [B, 10, 6]
+    #       -> state_projector -> [B, 10, 64]
+    #       -> pos_embedding 추가 -> [B, 10, 64]
+    #       -> Transformer Encoder -> [B, 10, 64]
+    #       -> 마지막 시간 스텝 선택 -> [B, 64]
+    #       -> head -> [B, 6]
     def forward(self, state_seq):
-        x = self.state_projector(state_seq) + self.pos_embedding
+        #print(f"[forward] state_seq: {state_seq.shape}")
+        x = self.state_projector(state_seq)
+        #print(f"[forward] after state_projector: {x.shape}")
+        x = x + self.pos_embedding
+        #print(f"[forward] after pos_embedding: {x.shape}")
         x = self.transformer_encoder(x)
-        return self.head(x[:, -1])
+        #print(f"[forward] after transformer_encoder: {x.shape}")
+        x = x[:, -1]
+        #print(f"[forward] last time step: {x.shape}")
+        x = self.head(x)
+        #print(f"[forward] output action: {x.shape}")
+        return x
 
 # --- GLFW 기반 실시간 Closed-Loop 시뮬레이션 ---
 def run_glfw_eval(mj_model, mj_data, model):
