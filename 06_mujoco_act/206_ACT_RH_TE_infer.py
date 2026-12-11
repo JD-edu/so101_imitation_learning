@@ -1,8 +1,8 @@
 """
 2_action_chunking_rh_te_inference_glfw.py
 SO101 Action Chunking with Receding Horizon & Temporal Ensembling
-- Random Start & Fixed Target Poses (+-10 deg)
-- Small Red Target Marker (Sphere r=0.015m)
+- Random Start & Fixed Target Poses (+-25 deg)
+- Blue Start / Red Target Markers
 - Mouse Left-Click Disturbance Injection
 - Receding Horizon (Re-planning every step) + Temporal Ensembling Filter
 """
@@ -15,13 +15,20 @@ import numpy as np
 import torch
 import torch.nn as nn
 import mujoco
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 DOF = 6
 HISTORY = 10
 CHUNK_SIZE = 30
-MODEL_PATH = str(Path(__file__).resolve().with_name("action_chunking_rh_te_v2.pt"))
+STEPS_PER_EP = 300
+CONTROL_SUBSTEPS = 1
+MODEL_PATH = str(Path(__file__).resolve().with_name("action_chunking_rh_te_300steps.pt"))
 XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
 EXP_WEIGHT_M = 0.05  # Temporal Ensembling 지수 감쇠 계수
+START_POSE = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
+GOAL_POSE = torch.tensor([0.7, 0.5, -0.4, 0.6, -0.5, 0.035], dtype=torch.float32)
+START_SPREAD_RAD = math.radians(25.0)
+GRIPPER_SPREAD = 0.02
 
 # 마우스 인터랙션 콜백 변수
 button_left = False
@@ -96,16 +103,10 @@ class ActionChunkTransformer(nn.Module):
         pred_flat = self.action_head(x[:, -1])
         return pred_flat.view(-1, self.chunk_size, self.dof)
 
-# 임의의 관절 각도(target_qpos)에 따른 End-Effector 3D 월드 좌표 계산 (FK)
-def get_target_3d_position(mj_model, target_qpos):
-    temp_data = mujoco.MjData(mj_model)
-    temp_data.qpos[:DOF] = target_qpos
-    mujoco.mj_forward(mj_model, temp_data)
-
-    site_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, "graspframe")
-    if site_id != -1:
-        return temp_data.site_xpos[site_id].copy()
-    return temp_data.xpos[-1].copy()
+def sample_start_pose():
+    offset = torch.empty(DOF).uniform_(-START_SPREAD_RAD, START_SPREAD_RAD)
+    offset[-1] = torch.empty(1).uniform_(-GRIPPER_SPREAD, GRIPPER_SPREAD).item()
+    return START_POSE + offset
 
 def main():
     global mj_model, cam, scn, trigger_disturbance
@@ -156,39 +157,33 @@ def main():
     cam.distance = 1.2
     cam.lookat = [0.0, 0.0, 0.2]
 
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
-    base_pos2 = torch.tensor([ 0.7,  0.5, -0.4,  0.6, -0.5, 0.035], dtype=torch.float32)
-    DEG10_RAD = 10.0 * (math.pi / 180.0)  # +-10도 범위
+    target_marker_pos = site_position_for_pose(mj_model, GOAL_POSE.numpy())
 
     # Temporal Ensembling 지수 가중치 (w_i = exp(-m * i))
     weights = np.exp(-EXP_WEIGHT_M * np.arange(CHUNK_SIZE))
 
     def reset_episode():
-        # 학습 범위와 동일한 +-10도 랜덤 시작점/고정 목표점 생성
-        joint_noise1 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise1 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        pos1 = base_pos1 + torch.cat([joint_noise1, gripper_noise1])
-
-        pos2 = base_pos2.clone()  # 목표 입력이 없으므로 고정 목표 사용
+        # 205/206 학습과 동일한 시작 자세 분포
+        pos1 = sample_start_pose()
 
         mujoco.mj_resetData(mj_model, mj_data)
         mj_data.qpos[:DOF] = pos1.numpy()
         mujoco.mj_forward(mj_model, mj_data)
 
         state_buf = [mj_data.qpos[:DOF].copy() for _ in range(HISTORY)]
-        target_pos_3d = get_target_3d_position(mj_model, pos2.numpy())
+        start_marker_pos = site_position_for_pose(mj_model, pos1.numpy())
 
         # Temporal Ensembling 중첩 버퍼 초기화
         all_time_actions = {}
-        return state_buf, target_pos_3d, all_time_actions
+        return state_buf, start_marker_pos, all_time_actions
 
-    state_buffer, target_marker_pos, all_time_actions = reset_episode()
+    state_buffer, start_marker_pos, all_time_actions = reset_episode()
     current_time_step = 0
 
     print("\n" + "=" * 70)
     print("[*] Receding Horizon (매 타임스텝 재추론) + Temporal Ensembling 가동 중")
     print("[*] 마우스 좌클릭: 외란(Impulse) 관절 속도 변화 주입 -> 복원 여부 관찰")
-    print("[*] 작은 붉은 구체(r=0.015m): 현재 에피소드의 고정 도달 목표 지점")
+    print("[*] 청색 구체: 시작점 / 적색 구체: 고정 목표점")
     print("=" * 70 + "\n")
 
     while not glfw.window_should_close(window):
@@ -228,41 +223,32 @@ def main():
 
         # 5) 액추에이터 제어 및 롤링 버퍼 갱신
         mj_data.ctrl[:DOF] = final_action
-        mujoco.mj_step(mj_model, mj_data)
+        for _ in range(CONTROL_SUBSTEPS):
+            mujoco.mj_step(mj_model, mj_data)
 
         state_buffer.pop(0)
         state_buffer.append(mj_data.qpos[:DOF].copy())
         current_time_step += 1
 
-        # 120스텝 실행 후 새로운 랜덤 에피소드로 리셋
-        if current_time_step >= 120:
-            state_buffer, target_marker_pos, all_time_actions = reset_episode()
+        # 205와 같은 길이만큼 실행한 후 새로운 랜덤 에피소드로 리셋
+        if current_time_step >= STEPS_PER_EP:
+            state_buffer, start_marker_pos, all_time_actions = reset_episode()
             current_time_step = 0
 
-        # 6) GLFW 화면 렌더링 & 작은 목표 마커 구체 추가
+        # 6) GLFW 화면 렌더링과 시작점·목표점 표시
         width, height = glfw.get_framebuffer_size(window)
         viewport = mujoco.MjrRect(0, 0, width, height)
 
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
 
-        # 씬에 작은 크기(반지름 0.015m)의 붉은 반투명 구체 마커 렌더링
-        if scn.ngeom < scn.maxgeom:
-            geom = scn.geoms[scn.ngeom]
-            mujoco.mjv_initGeom(
-                geom,
-                mujoco.mjtGeom.mjGEOM_SPHERE,
-                np.array([0.015, 0, 0]),           # 작은 구체 반지름 (15mm)
-                target_marker_pos,                # 목표 위치 3D 좌표
-                np.eye(3).flatten(),
-                np.array([1.0, 0.1, 0.1, 0.7])     # 선명한 반투명 붉은색 (RGBA)
-            )
-            scn.ngeom += 1
+        add_start_goal_markers(scn, start_marker_pos, target_marker_pos)
 
         mujoco.mjr_render(viewport, scn, con)
         glfw.swap_buffers(window)
         glfw.poll_events()
 
-        time_until_next = mj_model.opt.timestep - (time.time() - step_start)
+        time_until_next = (mj_model.opt.timestep * CONTROL_SUBSTEPS
+                           - (time.time() - step_start))
         if time_until_next > 0:
             time.sleep(time_until_next)
 

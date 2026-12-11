@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 import mujoco
 import numpy as np
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 torch.manual_seed(42)
 
@@ -19,7 +20,7 @@ XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
 
 DOF = 6
 NUM_EPISODES = 100
-STEPS_PER_EP = 100
+STEPS_PER_EP = 300
 HISTORY = 10         # 과거 10개 프레임 슬라이딩 윈도우
 CHUNK_SIZE = 30      # 한 번에 일괄 예측할 미래 행동 스텝 수 (K=30)
 BATCH_SIZE = 64
@@ -194,6 +195,9 @@ def run_glfw_eval(mj_model, mj_data, model):
     cam.lookat = [0.0, 0.0, 0.2]
 
     eval_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01])
+    goal_pos = np.array([0.7, 0.5, -0.4, 0.6, -0.5, 0.035])
+    start_xyz = site_position_for_pose(mj_model, eval_pos1.numpy())
+    goal_xyz = site_position_for_pose(mj_model, goal_pos)
 
     def reset_robot():
         mujoco.mj_resetData(mj_model, mj_data)
@@ -240,6 +244,7 @@ def run_glfw_eval(mj_model, mj_data, model):
         viewport = mujoco.MjrRect(0, 0, width, height)
 
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
+        add_start_goal_markers(scn, start_xyz, goal_xyz)
         mujoco.mjr_render(viewport, scn, con)
 
         glfw.swap_buffers(window)

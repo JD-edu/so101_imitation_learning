@@ -3,18 +3,18 @@
 SO101 CVAE + Action Chunking Transformer (ACT) Full Inference Loop
 - CVAE Latent Token z=0 for Standard Mode Evaluation
 - Receding Horizon (Every Step Re-planning) + Temporal Ensembling Filter
-- Random Start & Random Target Poses (+-10 deg)
-- Small Red Target Marker (Sphere r=0.015m)
+- Random Start (+-25 deg) & Random Target Poses (+-10 deg)
+- Blue Start / Red Target Markers
 - Mouse Left-Click Disturbance Injection
 """
 
 from pathlib import Path
-import math
 import time
 import glfw
 import numpy as np
 import torch
 import mujoco
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 DOF = 6
 HISTORY = 10
@@ -24,8 +24,6 @@ D_MODEL = 64
 NHEAD = 4
 NUM_LAYERS = 2
 EXP_WEIGHT_M = 0.05  # Temporal Ensembling 지수 감쇠 계수
-STEPS_PER_EP = 100
-MODEL_PATH = str(Path(__file__).resolve().with_name("cvae_act_goal_transformer_v2.pt"))
 XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
 
 # GLFW 마우스 인터랙션 콜백 변수
@@ -78,17 +76,11 @@ _spec = spec_from_file_location("goal_act_training", Path(__file__).with_name("2
 _training = module_from_spec(_spec)
 _spec.loader.exec_module(_training)
 GoalCVAE_ACT = _training.GoalCVAE_ACT
-
-# Forward Kinematics를 이용해 특정 관절 각도의 말단(End-Effector) 3D 월드 좌표 계산
-def get_target_3d_position(mj_model, target_qpos):
-    temp_data = mujoco.MjData(mj_model)
-    temp_data.qpos[:DOF] = target_qpos
-    mujoco.mj_forward(mj_model, temp_data)
-
-    site_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, "graspframe")
-    if site_id != -1:
-        return temp_data.site_xpos[site_id].copy()
-    return temp_data.xpos[-1].copy()
+STEPS_PER_EP = _training.STEPS_PER_EP
+CONTROL_SUBSTEPS = _training.CONTROL_SUBSTEPS
+MODEL_PATH = _training.MODEL_PATH
+sample_start_pose = _training.sample_start_pose
+sample_goal_pose = _training.sample_goal_pose
 
 # --- 3. 메인 추론 루프 ---
 def main():
@@ -140,21 +132,12 @@ def main():
     cam.distance = 1.2
     cam.lookat = [0.0, 0.0, 0.2]
 
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
-    base_pos2 = torch.tensor([ 0.7,  0.5, -0.4,  0.6, -0.5, 0.035], dtype=torch.float32)
-    DEG10_RAD = 10.0 * (math.pi / 180.0)
-
     weights = np.exp(-EXP_WEIGHT_M * np.arange(CHUNK_SIZE))
 
     # 랜덤 시작점 및 목표점 리셋 함수
     def reset_episode():
-        joint_noise1 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise1 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        start_pos = base_pos1 + torch.cat([joint_noise1, gripper_noise1])
-
-        joint_noise2 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise2 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        target_pos = base_pos2 + torch.cat([joint_noise2, gripper_noise2])
+        start_pos = sample_start_pose()
+        target_pos = sample_goal_pose()
 
         mujoco.mj_resetData(mj_model, mj_data)
         mj_data.qpos[:DOF] = start_pos.numpy()
@@ -162,17 +145,18 @@ def main():
 
         initial_input = np.concatenate([mj_data.qpos[:DOF].copy(), target_pos.numpy()])
         state_buf = [initial_input.copy() for _ in range(HISTORY)]
-        target_marker_pos = get_target_3d_position(mj_model, target_pos.numpy())
+        start_marker_pos = site_position_for_pose(mj_model, start_pos.numpy())
+        target_marker_pos = site_position_for_pose(mj_model, target_pos.numpy())
         all_time_actions = {}
-        return state_buf, target_pos.numpy(), target_marker_pos, all_time_actions
+        return state_buf, target_pos.numpy(), start_marker_pos, target_marker_pos, all_time_actions
 
-    state_buffer, current_goal, target_marker_pos, all_time_actions = reset_episode()
+    state_buffer, current_goal, start_marker_pos, target_marker_pos, all_time_actions = reset_episode()
     current_time_step = 0
 
     print("\n" + "=" * 75)
     print("[*] Full ACT 추론 파이프라인 가동 (CVAE z=0 + RH + Temporal Ensembling)")
     print("[*] 마우스 좌클릭: 임펄스 외란(Disturbance) 관절 속도 변화 인가")
-    print("[*] 작은 붉은 마커(r=0.015m): 현재 에피소드의 랜덤 도달 목표 위치")
+    print("[*] 청색 마커: 시작점 / 적색 마커: 현재 에피소드의 목표 위치")
     print("=" * 75 + "\n")
 
     while not glfw.window_should_close(window):
@@ -213,15 +197,16 @@ def main():
 
         # 5) 액추에이터 제어 및 버퍼 갱신
         mj_data.ctrl[:DOF] = final_action
-        mujoco.mj_step(mj_model, mj_data)
+        for _ in range(CONTROL_SUBSTEPS):
+            mujoco.mj_step(mj_model, mj_data)
 
         state_buffer.pop(0)
         state_buffer.append(np.concatenate([mj_data.qpos[:DOF].copy(), current_goal]))
         current_time_step += 1
 
-        # 120스텝 후 새로운 랜덤 에피소드로 리셋
-        if current_time_step >= STEPS_PER_EP + 20:
-            state_buffer, current_goal, target_marker_pos, all_time_actions = reset_episode()
+        # 학습과 같은 300스텝 후 새로운 랜덤 에피소드로 리셋
+        if current_time_step >= STEPS_PER_EP:
+            state_buffer, current_goal, start_marker_pos, target_marker_pos, all_time_actions = reset_episode()
             current_time_step = 0
 
         # 6) 화면 렌더링 & 작은 적색 마커 표시
@@ -230,24 +215,14 @@ def main():
 
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
 
-        # 목표 위치에 작은 붉은 구체(반지름 15mm) 시각화
-        if scn.ngeom < scn.maxgeom:
-            geom = scn.geoms[scn.ngeom]
-            mujoco.mjv_initGeom(
-                geom,
-                mujoco.mjtGeom.mjGEOM_SPHERE,
-                np.array([0.015, 0, 0]),           # 작은 반지름 (15mm)
-                target_marker_pos,                # 목표 위치 좌표
-                np.eye(3).flatten(),
-                np.array([1.0, 0.1, 0.1, 0.75])    # 선명한 반투명 적색 (RGBA)
-            )
-            scn.ngeom += 1
+        add_start_goal_markers(scn, start_marker_pos, target_marker_pos)
 
         mujoco.mjr_render(viewport, scn, con)
         glfw.swap_buffers(window)
         glfw.poll_events()
 
-        time_until_next = mj_model.opt.timestep - (time.time() - step_start)
+        time_until_next = (mj_model.opt.timestep * CONTROL_SUBSTEPS
+                           - (time.time() - step_start))
         if time_until_next > 0:
             time.sleep(time_until_next)
 

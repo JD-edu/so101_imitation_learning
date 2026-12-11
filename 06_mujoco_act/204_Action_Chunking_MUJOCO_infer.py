@@ -9,6 +9,8 @@ import glfw
 import torch
 import torch.nn as nn
 import mujoco
+import numpy as np
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
 
@@ -129,7 +131,10 @@ def main():
     cam.distance = 1.2
     cam.lookat = [0.0, 0.0, 0.2]
 
-    UNSEEN_START_POS = torch.tensor([-0.10, -0.10, 0.15, 0.20, -0.10, 0.000], dtype=torch.float32)
+    UNSEEN_START_POS = torch.tensor([-0.60, -0.80,  0.50, -0.30,  0.20, 0.010], dtype=torch.float32)
+    goal_pos = np.array([0.7, 0.5, -0.4, 0.6, -0.5, 0.035])
+    start_xyz = site_position_for_pose(mj_model, UNSEEN_START_POS.numpy())
+    goal_xyz = site_position_for_pose(mj_model, goal_pos)
 
     def reset_unseen():
         mujoco.mj_resetData(mj_model, mj_data)
@@ -177,6 +182,7 @@ def main():
         viewport = mujoco.MjrRect(0, 0, width, height)
 
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
+        add_start_goal_markers(scn, start_xyz, goal_xyz)
         mujoco.mjr_render(viewport, scn, con)
 
         glfw.swap_buffers(window)

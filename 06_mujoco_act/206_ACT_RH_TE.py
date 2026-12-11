@@ -1,9 +1,4 @@
-"""
-2_action_chunking_train_glfw.py
-SO101 6-DoF Action Chunking (K=30) Training with Random Start & Fixed Target Poses
-- Dataset: No joint disturbances, Pure Smooth S-Curve Trajectories
-- Visualization: GLFW Viewer with ./scene.xml
-"""
+"""205와 같은 합성 데이터로 학습하고 RH/TE로 매 스텝 제어하는 206."""
 
 from pathlib import Path
 import math
@@ -14,19 +9,28 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 import mujoco
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 torch.manual_seed(42)
 
 DOF = 6
-NUM_EPISODES = 100
-STEPS_PER_EP = 100
+NUM_EPISODES = 1000
+STEPS_PER_EP = 300
+CONTROL_SUBSTEPS = 1
 HISTORY = 10         # 슬라이딩 윈도우 크기
 CHUNK_SIZE = 30      # Action Chunk 크기 (미래 K=30스텝 일괄 예측)
 BATCH_SIZE = 64
 EPOCHS = 45
 LR = 1e-3
-MODEL_PATH = str(Path(__file__).resolve().with_name("action_chunking_rh_te_v2.pt"))
+MODEL_PATH = str(Path(__file__).resolve().with_name("action_chunking_rh_te_300steps.pt"))
 XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
+PLOT_PATH = Path(__file__).resolve().with_name("206_multistart_trajectories.png")
+START_POSE = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
+GOAL_POSE = torch.tensor([0.7, 0.5, -0.4, 0.6, -0.5, 0.035], dtype=torch.float32)
+START_SPREAD_RAD = math.radians(25.0)
+GRIPPER_SPREAD = 0.02
+END_EFFECTOR_SITE = "graspframe"
+NUM_TRAJECTORIES_TO_PLOT = 10
 
 # --- 마우스 인터랙션 콜백 변수 ---
 button_left = False
@@ -68,23 +72,19 @@ def scroll(window, xoffset, yoffset):
     global mj_model, scn, cam
     mujoco.mjv_moveCamera(mj_model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0, -0.05 * yoffset, scn, cam)
 
-# --- 1. 랜덤 시작점 & 고정 목표점 데모 데이터 수집 (외란 없음) ---
+def sample_start_pose():
+    offset = torch.empty(DOF).uniform_(-START_SPREAD_RAD, START_SPREAD_RAD)
+    offset[-1] = torch.empty(1).uniform_(-GRIPPER_SPREAD, GRIPPER_SPREAD).item()
+    return START_POSE + offset
+
+
+# --- 1. 205와 같은 다양한 시작점·고정 목표 데모 수집 ---
 def generate_random_p2p_episodes(model, data):
     print(f"[*] MuJoCo 환경에서 랜덤 시작점/고정 목표점 {NUM_EPISODES}세트 P2P 데모 수집 중...")
-    
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
-    base_pos2 = torch.tensor([ 0.7,  0.5, -0.4,  0.6, -0.5, 0.035], dtype=torch.float32)
-
-    DEG10_RAD = 10.0 * (math.pi / 180.0)  # +-10도 범위 (약 0.1745 rad)
 
     all_states, all_actions = [], []
     for ep in range(NUM_EPISODES):
-        # 1~5축 회전 관절: +-10도 랜덤 / 6축 그리퍼: +-0.005 rad
-        joint_noise1 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise1 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        start_pos = base_pos1 + torch.cat([joint_noise1, gripper_noise1])
-
-        target_pos = base_pos2.clone()  # 목표 입력이 없으므로 고정 목표 사용
+        start_pos = START_POSE.clone() if ep == 0 else sample_start_pose()
 
         # 로봇 상태 초기화
         mujoco.mj_resetData(model, data)
@@ -95,15 +95,14 @@ def generate_random_p2p_episodes(model, data):
         ep_states, ep_actions = [], []
         for step in range(STEPS_PER_EP):
             tau = step / (STEPS_PER_EP - 1)
-            # Smoothstep (가감속 S-Curve)
             smooth_s = 3.0 * (tau ** 2) - 2.0 * (tau ** 3)
-            
-            # 외란 없이 깔끔한 보간 궤적 제어
-            target_ctrl = (1.0 - smooth_s) * start_pos + smooth_s * target_pos
+            step_noise = (torch.rand(DOF) - 0.5) * 0.005 * (1.0 - smooth_s)
+            target_ctrl = (1.0 - smooth_s) * start_pos + smooth_s * GOAL_POSE + step_noise
 
             current_state = data.qpos[:DOF].copy()
             data.ctrl[:DOF] = target_ctrl.numpy()
-            mujoco.mj_step(model, data)
+            for _ in range(CONTROL_SUBSTEPS):
+                mujoco.mj_step(model, data)
 
             ep_states.append(current_state)
             ep_actions.append(target_ctrl.numpy())
@@ -111,33 +110,74 @@ def generate_random_p2p_episodes(model, data):
         all_states.append(ep_states)
         all_actions.append(ep_actions)
 
-    return torch.tensor(all_states, dtype=torch.float32), torch.tensor(all_actions, dtype=torch.float32)
+    return (torch.from_numpy(np.asarray(all_states, dtype=np.float32)),
+            torch.from_numpy(np.asarray(all_actions, dtype=np.float32)))
+
+
+def plot_synthetic_trajectories(model, states):
+    """205와 같은 방식으로 실제 시작·종점과 목표의 엔드이펙터 좌표를 표시한다."""
+    import matplotlib.pyplot as plt
+
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, END_EFFECTOR_SITE)
+    if site_id < 0:
+        raise ValueError(f"엔드이펙터 site를 찾을 수 없습니다: {END_EFFECTOR_SITE}")
+    fk_data = mujoco.MjData(model)
+
+    def end_effector_xyz(joints):
+        mujoco.mj_resetData(model, fk_data)
+        fk_data.qpos[:DOF] = joints
+        mujoco.mj_forward(model, fk_data)
+        return fk_data.site_xpos[site_id].copy()
+
+    states_np = states.numpy()
+    starts_xyz = np.array([end_effector_xyz(ep[0]) for ep in states_np])
+    ends_xyz = np.array([end_effector_xyz(ep[-1]) for ep in states_np])
+    goal_xyz = end_effector_xyz(GOAL_POSE.numpy())
+    indices = np.linspace(0, len(states_np) - 1,
+                          min(NUM_TRAJECTORIES_TO_PLOT, len(states_np)), dtype=int)
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.scatter(*starts_xyz.T, s=28, alpha=0.45, color="tab:blue",
+               label=f"start poses ({len(starts_xyz)})")
+    ax.scatter(*ends_xyz.T, s=18, alpha=0.65, color="tab:red",
+               label=f"actual endpoints ({len(ends_xyz)})")
+    for index in indices:
+        xyz = np.array([end_effector_xyz(joints) for joints in states_np[index]])
+        ax.plot(*xyz.T, linewidth=1.5, alpha=0.8)
+    ax.scatter(*goal_xyz, marker="*", s=230, color="tab:red", label="fixed target")
+    ax.set(xlabel="X (m)", ylabel="Y (m)", zlabel="Z (m)",
+           title="206: varied starts to one target (graspframe)")
+    ax.set_box_aspect((1, 1, 1))
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(PLOT_PATH, dpi=160)
+    print(f"[*] 3D 합성 궤적 저장: {PLOT_PATH}")
+    print("[*] Matplotlib 창을 닫으면 학습을 시작합니다.")
+    plt.show(block=True)
+    plt.close(fig)
 
 # --- 2. Action Chunking Dataset ---
 class ActionChunkDataset(Dataset):
     def __init__(self, states, actions, history=HISTORY, chunk_size=CHUNK_SIZE):
-        xs, ys = [], []
-        num_episodes = states.shape[0]
-
-        for ep in range(num_episodes):
-            ep_s, ep_a = states[ep], actions[ep]
-            last_t = len(ep_s) - chunk_size
-            for t in range(history - 1, last_t + 1):
-                # Input: 과거 History 시점의 관절 상태 [History, DOF]
-                # Target: 미래 K개 스텝의 목표 액션 [CHUNK_SIZE, DOF]
-                xs.append(ep_s[t - history + 1 : t + 1])
-                ys.append(ep_a[t : t + chunk_size])
-
-        if not xs:
+        if states.shape != actions.shape:
+            raise ValueError("상태와 행동 데이터의 크기가 다릅니다.")
+        self.samples_per_episode = states.shape[1] - history - chunk_size + 2
+        if states.shape[0] == 0 or self.samples_per_episode <= 0:
             raise ValueError("에피소드 길이가 history/chunk_size보다 짧거나 데이터가 비어 있습니다.")
-        self.x = torch.stack(xs)
-        self.y = torch.stack(ys)
+        self.states = states
+        self.actions = actions
+        self.history = history
+        self.chunk_size = chunk_size
 
     def __len__(self):
-        return len(self.x)
+        return self.states.shape[0] * self.samples_per_episode
 
     def __getitem__(self, idx):
-        return self.x[idx], self.y[idx]
+        ep, offset = divmod(idx, self.samples_per_episode)
+        t = self.history - 1 + offset
+        return (self.states[ep, t - self.history + 1 : t + 1],
+                self.actions[ep, t : t + self.chunk_size])
 
 # --- 3. Action Chunking Transformer 모델 ---
 class ActionChunkTransformer(nn.Module):
@@ -201,17 +241,17 @@ def run_glfw_eval(mj_model, mj_data, model):
     cam.distance = 1.2
     cam.lookat = [0.0, 0.0, 0.2]
 
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01])
-    DEG10_RAD = 10.0 * (math.pi / 180.0)
+    goal_xyz = site_position_for_pose(mj_model, GOAL_POSE.numpy())
+    start_xyz = None
 
     def reset_eval_robot():
-        joint_noise = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        test_start = base_pos1 + torch.cat([joint_noise, gripper_noise])
+        nonlocal start_xyz
+        test_start = sample_start_pose()
 
         mujoco.mj_resetData(mj_model, mj_data)
         mj_data.qpos[:DOF] = test_start.numpy()
         mujoco.mj_forward(mj_model, mj_data)
+        start_xyz = site_position_for_pose(mj_model, test_start.numpy())
         return [mj_data.qpos[:DOF].copy() for _ in range(HISTORY)]
 
     state_buffer = reset_eval_robot()
@@ -233,13 +273,14 @@ def run_glfw_eval(mj_model, mj_data, model):
         candidates = all_time_actions.pop(step_cnt)
         next_action = sum(action * weight for action, weight in candidates) / sum(weight for _, weight in candidates)
         mj_data.ctrl[:DOF] = next_action
-        mujoco.mj_step(mj_model, mj_data)
+        for _ in range(CONTROL_SUBSTEPS):
+            mujoco.mj_step(mj_model, mj_data)
 
         state_buffer.pop(0)
         state_buffer.append(mj_data.qpos[:DOF].copy())
 
         step_cnt += 1
-        if step_cnt >= STEPS_PER_EP + 20:
+        if step_cnt >= STEPS_PER_EP:
             state_buffer = reset_eval_robot()
             all_time_actions.clear()
             step_cnt = 0
@@ -248,12 +289,14 @@ def run_glfw_eval(mj_model, mj_data, model):
         viewport = mujoco.MjrRect(0, 0, width, height)
 
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
+        add_start_goal_markers(scn, start_xyz, goal_xyz)
         mujoco.mjr_render(viewport, scn, con)
 
         glfw.swap_buffers(window)
         glfw.poll_events()
 
-        time_until_next = mj_model.opt.timestep - (time.time() - step_start)
+        time_until_next = (mj_model.opt.timestep * CONTROL_SUBSTEPS
+                           - (time.time() - step_start))
         if time_until_next > 0:
             time.sleep(time_until_next)
 
@@ -275,9 +318,11 @@ def main():
         return
 
     states, actions = generate_random_p2p_episodes(mj_model, mj_data)
+    plot_synthetic_trajectories(mj_model, states)
 
-    train_ds = ActionChunkDataset(states[:80], actions[:80])
-    test_ds = ActionChunkDataset(states[80:], actions[80:])
+    split = int(NUM_EPISODES * 0.8)
+    train_ds = ActionChunkDataset(states[:split], actions[:split])
+    test_ds = ActionChunkDataset(states[split:], actions[split:])
 
     train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
     test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False)

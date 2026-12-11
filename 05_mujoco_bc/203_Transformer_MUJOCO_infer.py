@@ -123,7 +123,7 @@ def main():
     cam.lookat = [0.0, 0.0, 0.2]
 
     # 3. 훈련에 없던 새로운 시작 자세
-    UNSEEN_START_POS = torch.tensor([-0.10, -0.10, 0.15, 0.20, -0.10, 0.000], dtype=torch.float32)
+    UNSEEN_START_POS = torch.tensor([-0.30, -0.60, 0.75, 0.50, -0.10, 0.000], dtype=torch.float32)
 
     def reset_to_unseen():
         mujoco.mj_resetData(mj_model, mj_data)

@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 import mujoco
+from endpoint_markers import add_start_goal_markers, site_position_for_pose
 
 torch.manual_seed(42)
 np.random.seed(42)
@@ -22,8 +23,9 @@ np.random.seed(42)
 # --- 하이퍼파라미터 정의 ---
 DOF = 6
 INPUT_DIM = DOF * 2  # State(6) + Goal(6) = 12
-NUM_EPISODES = 400
-STEPS_PER_EP = 100
+NUM_EPISODES = 1000
+STEPS_PER_EP = 300
+CONTROL_SUBSTEPS = 1
 HISTORY = 10         # 슬라이딩 윈도우 크기
 CHUNK_SIZE = 30      # 미래 K=30스텝 일괄 예측
 LATENT_DIM = 16      # CVAE 잠재 변수 z 차원
@@ -34,8 +36,16 @@ BATCH_SIZE = 64
 EPOCHS = 80
 LR = 1e-3
 KL_WEIGHT = 0.01     # 안정적 복원을 위한 낮은 KL 가중치
-MODEL_PATH = str(Path(__file__).resolve().with_name("cvae_act_goal_transformer_v2.pt"))
+MODEL_PATH = str(Path(__file__).resolve().with_name("cvae_act_goal_transformer_300steps.pt"))
 XML_PATH = str(Path(__file__).resolve().with_name("scene.xml"))
+PLOT_PATH = Path(__file__).resolve().with_name("207_goal_conditioned_trajectories.png")
+START_POSE = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
+BASE_GOAL_POSE = torch.tensor([0.7, 0.5, -0.4, 0.6, -0.5, 0.035], dtype=torch.float32)
+START_SPREAD_RAD = math.radians(25.0)
+START_GRIPPER_SPREAD = 0.02
+GOAL_SPREAD_RAD = math.radians(10.0)
+GOAL_GRIPPER_SPREAD = 0.005
+NUM_TRAJECTORIES_TO_PLOT = 10
 
 # GLFW 마우스 인터랙션 콜백 변수
 button_left = False
@@ -77,23 +87,26 @@ def scroll(window, xoffset, yoffset):
     global mj_model, scn, cam
     mujoco.mjv_moveCamera(mj_model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0, -0.05 * yoffset, scn, cam)
 
-# --- 1. 랜덤 시작점 & 랜덤 목표점 데모 데이터 수집 (Goal 결합) ---
+def sample_start_pose():
+    offset = torch.empty(DOF).uniform_(-START_SPREAD_RAD, START_SPREAD_RAD)
+    offset[-1] = torch.empty(1).uniform_(-START_GRIPPER_SPREAD, START_GRIPPER_SPREAD).item()
+    return START_POSE + offset
+
+
+def sample_goal_pose():
+    offset = torch.empty(DOF).uniform_(-GOAL_SPREAD_RAD, GOAL_SPREAD_RAD)
+    offset[-1] = torch.empty(1).uniform_(-GOAL_GRIPPER_SPREAD, GOAL_GRIPPER_SPREAD).item()
+    return BASE_GOAL_POSE + offset
+
+
+# --- 1. 206과 같은 시작 범위에서 여러 목표로 향하는 데모 수집 ---
 def generate_random_p2p_episodes(model, data):
     print(f"[*] MuJoCo 환경에서 랜덤 P2P 데모 {NUM_EPISODES}세트 수집 중...")
-    
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01], dtype=torch.float32)
-    base_pos2 = torch.tensor([ 0.7,  0.5, -0.4,  0.6, -0.5, 0.035], dtype=torch.float32)
-    DEG10_RAD = 10.0 * (math.pi / 180.0)
 
     all_inputs, all_actions = [], []
     for ep in range(NUM_EPISODES):
-        joint_noise1 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise1 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        start_pos = base_pos1 + torch.cat([joint_noise1, gripper_noise1])
-
-        joint_noise2 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise2 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        target_pos = base_pos2 + torch.cat([joint_noise2, gripper_noise2])
+        start_pos = START_POSE.clone() if ep == 0 else sample_start_pose()
+        target_pos = sample_goal_pose()
 
         mujoco.mj_resetData(model, data)
         data.qpos[:DOF] = start_pos.numpy()
@@ -104,7 +117,8 @@ def generate_random_p2p_episodes(model, data):
         for step in range(STEPS_PER_EP):
             tau = step / (STEPS_PER_EP - 1)
             smooth_s = 3.0 * (tau ** 2) - 2.0 * (tau ** 3)
-            target_ctrl = (1.0 - smooth_s) * start_pos + smooth_s * target_pos
+            step_noise = (torch.rand(DOF) - 0.5) * 0.005 * (1.0 - smooth_s)
+            target_ctrl = (1.0 - smooth_s) * start_pos + smooth_s * target_pos + step_noise
 
             current_state = data.qpos[:DOF].copy()
             
@@ -112,7 +126,8 @@ def generate_random_p2p_episodes(model, data):
             state_goal_vec = np.concatenate([current_state, target_pos.numpy()], axis=0)
 
             data.ctrl[:DOF] = target_ctrl.numpy()
-            mujoco.mj_step(model, data)
+            for _ in range(CONTROL_SUBSTEPS):
+                mujoco.mj_step(model, data)
 
             ep_inputs.append(state_goal_vec)
             ep_actions.append(target_ctrl.numpy())
@@ -120,33 +135,75 @@ def generate_random_p2p_episodes(model, data):
         all_inputs.append(ep_inputs)
         all_actions.append(ep_actions)
 
-    return torch.tensor(all_inputs, dtype=torch.float32), torch.tensor(all_actions, dtype=torch.float32)
+    return (torch.from_numpy(np.asarray(all_inputs, dtype=np.float32)),
+            torch.from_numpy(np.asarray(all_actions, dtype=np.float32)))
+
+
+def plot_synthetic_trajectories(model, inputs):
+    """시작점, 실제 종점, 각 에피소드의 목표와 샘플 궤적을 3D로 표시한다."""
+    import matplotlib.pyplot as plt
+
+    site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "graspframe")
+    if site_id < 0:
+        raise ValueError("MuJoCo site를 찾을 수 없습니다: graspframe")
+    fk_data = mujoco.MjData(model)
+
+    def end_effector_xyz(joints):
+        mujoco.mj_resetData(model, fk_data)
+        fk_data.qpos[:DOF] = joints
+        mujoco.mj_forward(model, fk_data)
+        return fk_data.site_xpos[site_id].copy()
+
+    inputs_np = inputs.numpy()
+    starts = np.array([end_effector_xyz(ep[0, :DOF]) for ep in inputs_np])
+    ends = np.array([end_effector_xyz(ep[-1, :DOF]) for ep in inputs_np])
+    goals = np.array([end_effector_xyz(ep[0, DOF:]) for ep in inputs_np])
+    indices = np.linspace(0, len(inputs_np) - 1,
+                          min(NUM_TRAJECTORIES_TO_PLOT, len(inputs_np)), dtype=int)
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.scatter(*starts.T, s=28, alpha=0.45, color="tab:blue",
+               label=f"start poses ({len(starts)})")
+    ax.scatter(*ends.T, s=18, alpha=0.6, color="tab:red",
+               label=f"actual endpoints ({len(ends)})")
+    ax.scatter(*goals.T, marker="*", s=35, alpha=0.6, color="darkred",
+               label=f"target poses ({len(goals)})")
+    for index in indices:
+        xyz = np.array([end_effector_xyz(row[:DOF]) for row in inputs_np[index]])
+        ax.plot(*xyz.T, linewidth=1.5, alpha=0.8)
+    ax.set(xlabel="X (m)", ylabel="Y (m)", zlabel="Z (m)",
+           title="207: varied starts and goals (graspframe)")
+    ax.set_box_aspect((1, 1, 1))
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(PLOT_PATH, dpi=160)
+    print(f"[*] 3D 합성 궤적 저장: {PLOT_PATH}")
+    print("[*] Matplotlib 창을 닫으면 학습을 시작합니다.")
+    plt.show(block=True)
+    plt.close(fig)
 
 # --- 2. Action Chunk Dataset ---
 class GoalActionChunkDataset(Dataset):
     def __init__(self, inputs, actions, history=HISTORY, chunk_size=CHUNK_SIZE):
-        xs, ys = [], []
-        num_episodes = inputs.shape[0]
-
-        for ep in range(num_episodes):
-            ep_in, ep_a = inputs[ep], actions[ep]
-            last_t = len(ep_in) - chunk_size
-            for t in range(history - 1, last_t + 1):
-                # x: [HISTORY, 12] (과거 10스텝의 상태 + 목표 벡터)
-                # y: [CHUNK_SIZE, 6] (미래 30스텝의 목표 액션)
-                xs.append(ep_in[t - history + 1 : t + 1])
-                ys.append(ep_a[t : t + chunk_size])
-
-        if not xs:
+        if inputs.shape[:2] != actions.shape[:2]:
+            raise ValueError("입력과 행동 데이터의 에피소드·스텝 수가 다릅니다.")
+        self.samples_per_episode = inputs.shape[1] - history - chunk_size + 2
+        if inputs.shape[0] == 0 or self.samples_per_episode <= 0:
             raise ValueError("에피소드 길이가 history/chunk_size보다 짧거나 데이터가 비어 있습니다.")
-        self.x = torch.stack(xs)
-        self.y = torch.stack(ys)
+        self.inputs = inputs
+        self.actions = actions
+        self.history = history
+        self.chunk_size = chunk_size
 
     def __len__(self):
-        return len(self.x)
+        return self.inputs.shape[0] * self.samples_per_episode
 
     def __getitem__(self, idx):
-        return self.x[idx], self.y[idx]
+        ep, offset = divmod(idx, self.samples_per_episode)
+        t = self.history - 1 + offset
+        return (self.inputs[ep, t - self.history + 1 : t + 1],
+                self.actions[ep, t : t + self.chunk_size])
 
 # --- 3. CVAE Encoder ---
 class GoalCVAEEncoder(nn.Module):
@@ -235,17 +292,6 @@ def compute_loss(pred_actions, target_actions, mu, logvar, kl_weight=KL_WEIGHT):
     total_loss = recon_loss + kl_weight * kl_loss
     return total_loss, recon_loss, kl_loss
 
-# Forward Kinematics로 특정 관절 상태의 말단 3D 좌표 계산
-def get_target_3d_position(mj_model, target_qpos):
-    temp_data = mujoco.MjData(mj_model)
-    temp_data.qpos[:DOF] = target_qpos
-    mujoco.mj_forward(mj_model, temp_data)
-
-    site_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, "graspframe")
-    if site_id != -1:
-        return temp_data.site_xpos[site_id].copy()
-    return temp_data.xpos[-1].copy()
-
 # --- 6. GLFW 실시간 시뮬레이션 평가 ---
 def run_glfw_eval(mj_model, mj_data, model):
     global cam, scn
@@ -275,20 +321,12 @@ def run_glfw_eval(mj_model, mj_data, model):
     cam.distance = 1.2
     cam.lookat = [0.0, 0.0, 0.2]
 
-    base_pos1 = torch.tensor([-0.6, -0.4, 0.5, -0.3, 0.2, 0.01])
-    base_pos2 = torch.tensor([ 0.7,  0.5, -0.4,  0.6, -0.5, 0.035])
-    DEG10_RAD = 10.0 * (math.pi / 180.0)
     EXP_WEIGHT_M = 0.05
     weights = np.exp(-EXP_WEIGHT_M * np.arange(CHUNK_SIZE))
 
     def reset_eval_robot():
-        joint_noise1 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise1 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        start_pos = base_pos1 + torch.cat([joint_noise1, gripper_noise1])
-
-        joint_noise2 = (torch.rand(5) * 2.0 - 1.0) * DEG10_RAD
-        gripper_noise2 = (torch.rand(1) * 2.0 - 1.0) * 0.005
-        target_pos = base_pos2 + torch.cat([joint_noise2, gripper_noise2])
+        start_pos = sample_start_pose()
+        target_pos = sample_goal_pose()
 
         mujoco.mj_resetData(mj_model, mj_data)
         mj_data.qpos[:DOF] = start_pos.numpy()
@@ -297,13 +335,14 @@ def run_glfw_eval(mj_model, mj_data, model):
         init_input = np.concatenate([mj_data.qpos[:DOF].copy(), target_pos.numpy()], axis=0)
         state_buffer = [init_input.copy() for _ in range(HISTORY)]
         
-        target_marker_pos = get_target_3d_position(mj_model, target_pos.numpy())
-        return state_buffer, target_pos.numpy(), target_marker_pos, {}
+        start_marker_pos = site_position_for_pose(mj_model, start_pos.numpy())
+        target_marker_pos = site_position_for_pose(mj_model, target_pos.numpy())
+        return state_buffer, target_pos.numpy(), start_marker_pos, target_marker_pos, {}
 
-    state_buffer, curr_target_goal, target_marker_pos, all_time_actions = reset_eval_robot()
+    state_buffer, curr_target_goal, start_marker_pos, target_marker_pos, all_time_actions = reset_eval_robot()
     current_time_step = 0
 
-    print("\n[*] Goal-Conditioned ACT 실시간 시연 중 (적색 마커: 목표 지점)...")
+    print("\n[*] Goal-Conditioned ACT 실시간 시연 중 (청색: 시작점, 적색: 목표 지점)...")
 
     while not glfw.window_should_close(window):
         step_start = time.time()
@@ -334,15 +373,16 @@ def run_glfw_eval(mj_model, mj_data, model):
 
         # 4) 물리 시뮬레이션 제어 및 버퍼 갱신
         mj_data.ctrl[:DOF] = final_action
-        mujoco.mj_step(mj_model, mj_data)
+        for _ in range(CONTROL_SUBSTEPS):
+            mujoco.mj_step(mj_model, mj_data)
 
         new_input = np.concatenate([mj_data.qpos[:DOF].copy(), curr_target_goal], axis=0)
         state_buffer.pop(0)
         state_buffer.append(new_input)
         current_time_step += 1
 
-        if current_time_step >= STEPS_PER_EP + 20:
-            state_buffer, curr_target_goal, target_marker_pos, all_time_actions = reset_eval_robot()
+        if current_time_step >= STEPS_PER_EP:
+            state_buffer, curr_target_goal, start_marker_pos, target_marker_pos, all_time_actions = reset_eval_robot()
             current_time_step = 0
 
         # 5) GLFW 렌더링 & 적색 목표 마커 표시
@@ -350,23 +390,14 @@ def run_glfw_eval(mj_model, mj_data, model):
         viewport = mujoco.MjrRect(0, 0, width, height)
         mujoco.mjv_updateScene(mj_model, mj_data, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, scn)
 
-        if scn.ngeom < scn.maxgeom:
-            geom = scn.geoms[scn.ngeom]
-            mujoco.mjv_initGeom(
-                geom,
-                mujoco.mjtGeom.mjGEOM_SPHERE,
-                np.array([0.015, 0, 0]),
-                target_marker_pos,
-                np.eye(3).flatten(),
-                np.array([1.0, 0.1, 0.1, 0.8])
-            )
-            scn.ngeom += 1
+        add_start_goal_markers(scn, start_marker_pos, target_marker_pos)
 
         mujoco.mjr_render(viewport, scn, con)
         glfw.swap_buffers(window)
         glfw.poll_events()
 
-        time_until_next = mj_model.opt.timestep - (time.time() - step_start)
+        time_until_next = (mj_model.opt.timestep * CONTROL_SUBSTEPS
+                           - (time.time() - step_start))
         if time_until_next > 0:
             time.sleep(time_until_next)
 
@@ -388,6 +419,7 @@ def main():
         return
 
     inputs, actions = generate_random_p2p_episodes(mj_model, mj_data)
+    plot_synthetic_trajectories(mj_model, inputs)
 
     split = int(NUM_EPISODES * 0.8)
     train_ds = GoalActionChunkDataset(inputs[:split], actions[:split])
